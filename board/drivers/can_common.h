@@ -159,18 +159,35 @@ bool can_check_checksum(CANPacket_t *packet) {
   return (calculate_checksum((uint8_t *) packet, CANPACKET_HEAD_SIZE + GET_LEN(packet)) == 0U);
 }
 
+// KOVA kept host frames (carrot panda can_common.h 355~360, fdcan.h 274~279): a safety mode may accept a host frame
+// in its TX hook and keep it, then hand it back when a frame it waits for is received, so the kept frame goes out on
+// that bus right behind it (Hyundai CAN-FD turn signal: our SPAS2 0x16A right behind the parking ECU's own).
+// The safety mode decides everything: which frames it keeps, when one goes out, and what it carries. The firmware only
+// holds back what the safety mode says it keeps and sends what its rx_tx hook returns. Built only when opendbc's
+// safety.h declares the two hooks (SAFETY_KEEP_TX_HOOKS); without them nothing here changes.
+#ifdef SAFETY_KEEP_TX_HOOKS
+void can_send_kept_after_rx(const CANPacket_t *to_push);
+#endif
+
 void can_send(CANPacket_t *to_push, uint8_t bus_number, bool skip_tx_hook) {
   bool tx_allowed = skip_tx_hook;
+  uint8_t tx_bus = bus_number;
   if (!tx_allowed) {
     mpu_safety_open();
     tx_allowed = safety_tx_hook(to_push) != 0;
+    #ifdef SAFETY_KEEP_TX_HOOKS
+    if (tx_allowed && safety_tx_kept(to_push)) {
+      // kept by the safety mode: not queued now and not returned as rejected (see can_send_kept_after_rx)
+      tx_bus = PANDA_CAN_CNT;
+    }
+    #endif
     mpu_safety_close();
   }
   if (tx_allowed) {
-    if (bus_number < PANDA_CAN_CNT) {
+    if (tx_bus < PANDA_CAN_CNT) {
       // add CAN packet to send queue
-      tx_buffer_overflow += can_push(can_queues[bus_number], to_push) ? 0U : 1U;
-      process_can(CAN_NUM_FROM_BUS_NUM(bus_number));
+      tx_buffer_overflow += can_push(can_queues[tx_bus], to_push) ? 0U : 1U;
+      process_can(CAN_NUM_FROM_BUS_NUM(tx_bus));
     }
   } else {
     safety_tx_blocked += 1U;
@@ -182,6 +199,21 @@ void can_send(CANPacket_t *to_push, uint8_t bus_number, bool skip_tx_hook) {
     rx_buffer_overflow += can_push(&can_rx_q, to_push) ? 0U : 1U;
   }
 }
+
+#ifdef SAFETY_KEEP_TX_HOOKS
+// Called for every received frame right after the safety RX hook: the frame the safety mode returns goes out now on
+// the bus the frame came in on, without the TX hook again (the safety mode accepted it when it kept it).
+void can_send_kept_after_rx(const CANPacket_t *to_push) {
+  CANPacket_t to_send = {0};
+  mpu_safety_open();
+  bool send = safety_rx_tx_hook(to_push, &to_send);
+  mpu_safety_close();
+  if (send) {
+    can_set_checksum(&to_send);
+    can_send(&to_send, to_push->bus, true);
+  }
+}
+#endif
 
 bool is_speed_valid(uint32_t speed, const uint32_t *all_speeds, uint8_t len) {
   bool ret = false;

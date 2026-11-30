@@ -201,6 +201,12 @@ static void can_rx(uint8_t can_number) {
     int bus_fwd_num = safety_fwd_hook(bus_number, to_push.addr);
     safety_rx_invalid += safety_rx_hook(&to_push) ? 0U : 1U;
     mpu_safety_close();
+
+    #ifdef SAFETY_KEEP_TX_HOOKS
+    // KOVA: a host frame the safety mode kept for this one goes out now, right behind it (can_common.h)
+    can_send_kept_after_rx(&to_push);
+    #endif
+
     if (bus_fwd_num >= 0) {
       CANPacket_t to_send;
 

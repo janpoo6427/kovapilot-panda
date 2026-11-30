@@ -13,3 +13,7 @@ env = Environment(
 
 panda = env.SharedObject("panda.os", "panda.c")
 libpanda = env.SharedLibrary("libpanda.so", [panda])
+
+# KOVA: the same with a stand-in safety mode that keeps host frames (SAFETY_KEEP_TX_HOOKS, tests/usbprotocol/test_keep_tx.py)
+panda_keep = env.SharedObject("panda_keep.os", "panda.c", CPPDEFINES=["LIBPANDA_FAKE_KEEP"])
+libpanda_keep = env.SharedLibrary("libpanda_keep.so", [panda_keep])

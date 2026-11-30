@@ -18,6 +18,35 @@ void mpu_safety_close(void) { }
 #include "boards/board_declarations.h"
 #include "opendbc/safety/safety.h"
 #include "main_definitions.h"
+
+#ifdef LIBPANDA_FAKE_KEEP
+// KOVA, test only (libpanda_keep.so): stands in for a safety mode with SAFETY_KEEP_TX_HOOKS so the firmware side in
+// drivers/can_common.h is tested before opendbc has the hooks. It keeps one accepted frame of fake_keep_addr on bus 0
+// and hands it back when a frame with the same id comes in on bus 0, once.
+#define SAFETY_KEEP_TX_HOOKS
+uint32_t fake_keep_addr = 0U;
+uint32_t fake_keep_asked = 0U;
+bool fake_kept_pending = false;
+CANPacket_t fake_kept;
+bool safety_tx_kept(const CANPacket_t *msg) {
+  fake_keep_asked += 1U;
+  bool keep = (fake_keep_addr != 0U) && (msg->addr == fake_keep_addr) && (msg->bus == 0U);
+  if (keep) {
+    fake_kept = *msg;
+    fake_kept_pending = true;
+  }
+  return keep;
+}
+bool safety_rx_tx_hook(const CANPacket_t *msg, CANPacket_t *to_send) {
+  bool send = fake_kept_pending && (msg->addr == fake_keep_addr) && (msg->bus == 0U);
+  if (send) {
+    *to_send = fake_kept;
+    fake_kept_pending = false;
+  }
+  return send;
+}
+#endif
+
 #include "drivers/can_common.h"
 
 can_ring *rx_q = &can_rx_q;
