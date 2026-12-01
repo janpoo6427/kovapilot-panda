@@ -103,6 +103,71 @@ void can_clear(can_ring *q) {
   refresh_can_tx_slots_available();
 }
 
+#ifdef SAFETY_KEEP_TX_HOOKS
+// KOVA kept host frames (see can_send_kept_after_rx below): the id and bus of each frame the safety mode keeps now. Only a
+// received frame with one of them runs the safety rx_tx hook; every other received frame costs one counter check. Asking
+// the hook on every received frame (both safety copies, about 4,800 frames/s on the IONIQ 9) slowed the CAN interrupts
+// until the camera bus TX queue overflowed and held the host frames back for 25 s (rlog 7c2--1, 2026-12-01 15:44:02,
+// kova_drivefix_1201). The safety mode releases a kept frame only behind a received frame with its id on its bus
+// (opendbc safety.h safety_rx_tx_hook), so nothing else changes.
+#define CAN_KEPT_RX_SLOTS 4U
+typedef struct {
+  uint32_t addr;
+  uint8_t bus;
+  bool used;
+} can_kept_rx_t;
+static can_kept_rx_t can_kept_rx[CAN_KEPT_RX_SLOTS];
+static volatile uint8_t can_kept_rx_cnt = 0U;
+
+static void can_kept_rx_clear(void) {
+  ENTER_CRITICAL();
+  for (uint8_t i = 0U; i < CAN_KEPT_RX_SLOTS; i++) {
+    can_kept_rx[i].used = false;
+  }
+  can_kept_rx_cnt = 0U;
+  EXIT_CRITICAL();
+}
+
+// a frame with this id waits on this bus (once per id and bus)
+static void can_kept_rx_add(uint32_t addr, uint8_t bus) {
+  ENTER_CRITICAL();
+  bool found = false;
+  uint8_t free_slot = CAN_KEPT_RX_SLOTS;
+  for (uint8_t i = 0U; i < CAN_KEPT_RX_SLOTS; i++) {
+    if (can_kept_rx[i].used) {
+      found = found || ((can_kept_rx[i].addr == addr) && (can_kept_rx[i].bus == bus));
+    } else if (free_slot == CAN_KEPT_RX_SLOTS) {
+      free_slot = i;
+    } else {
+    }
+  }
+  if (!found && (free_slot < CAN_KEPT_RX_SLOTS)) {
+    can_kept_rx[free_slot].addr = addr;
+    can_kept_rx[free_slot].bus = bus;
+    can_kept_rx[free_slot].used = true;
+    can_kept_rx_cnt += 1U;
+  }
+  EXIT_CRITICAL();
+}
+
+// true if a kept frame waits for this received frame (its id on its bus); the slot is freed, the safety mode decides
+static bool can_kept_rx_take(const CANPacket_t *msg) {
+  bool ret = false;
+  if (can_kept_rx_cnt != 0U) {
+    ENTER_CRITICAL();
+    for (uint8_t i = 0U; i < CAN_KEPT_RX_SLOTS; i++) {
+      if (can_kept_rx[i].used && (can_kept_rx[i].addr == msg->addr) && (can_kept_rx[i].bus == msg->bus)) {
+        can_kept_rx[i].used = false;
+        can_kept_rx_cnt -= 1U;
+        ret = true;
+      }
+    }
+    EXIT_CRITICAL();
+  }
+  return ret;
+}
+#endif
+
 // assign CAN numbering
 // bus num: CAN Bus numbers in panda, sent to/from USB
 //    Min: 0; Max: 127; Bit 7 marks message as receipt (bus 129 is receipt for but 1)
@@ -121,6 +186,9 @@ bus_config_t bus_config[PANDA_CAN_CNT] = {
 };
 
 void can_init_all(void) {
+  #ifdef SAFETY_KEEP_TX_HOOKS
+  can_kept_rx_clear();
+  #endif
   for (uint8_t i=0U; i < PANDA_CAN_CNT; i++) {
     bus_config[i].canfd_enabled = false;
     can_clear(can_queues[i]);
@@ -179,6 +247,7 @@ void can_send(CANPacket_t *to_push, uint8_t bus_number, bool skip_tx_hook) {
     if (tx_allowed && safety_tx_kept(to_push)) {
       // kept by the safety mode: not queued now and not returned as rejected (see can_send_kept_after_rx)
       tx_bus = PANDA_CAN_CNT;
+      can_kept_rx_add(to_push->addr, bus_number);
     }
     #endif
     mpu_safety_close();
@@ -201,16 +270,19 @@ void can_send(CANPacket_t *to_push, uint8_t bus_number, bool skip_tx_hook) {
 }
 
 #ifdef SAFETY_KEEP_TX_HOOKS
-// Called for every received frame right after the safety RX hook: the frame the safety mode returns goes out now on
-// the bus the frame came in on, without the TX hook again (the safety mode accepted it when it kept it).
+// Called for every received frame right after the safety RX hook. Only a frame with the id and bus of a kept frame asks
+// the safety mode (can_kept_rx_take above); the frame it returns goes out now on the bus the frame came in on, without the
+// TX hook again (the safety mode accepted it when it kept it).
 void can_send_kept_after_rx(const CANPacket_t *to_push) {
-  CANPacket_t to_send = {0};
-  mpu_safety_open();
-  bool send = safety_rx_tx_hook(to_push, &to_send);
-  mpu_safety_close();
-  if (send) {
-    can_set_checksum(&to_send);
-    can_send(&to_send, to_push->bus, true);
+  if (can_kept_rx_take(to_push)) {
+    CANPacket_t to_send = {0};
+    mpu_safety_open();
+    bool send = safety_rx_tx_hook(to_push, &to_send);
+    mpu_safety_close();
+    if (send) {
+      can_set_checksum(&to_send);
+      can_send(&to_send, to_push->bus, true);
+    }
   }
 }
 #endif

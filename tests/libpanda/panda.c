@@ -38,6 +38,7 @@ void mpu_safety_close(void) { }
 #endif
 uint32_t fake_keep_addr = 0U;
 uint32_t fake_keep_asked = 0U;
+uint32_t fake_rx_tx_asked = 0U;
 bool fake_kept_pending = false;
 CANPacket_t fake_kept;
 bool safety_tx_kept(const CANPacket_t *msg) {
@@ -50,6 +51,7 @@ bool safety_tx_kept(const CANPacket_t *msg) {
   return keep;
 }
 bool safety_rx_tx_hook(const CANPacket_t *msg, CANPacket_t *to_send) {
+  fake_rx_tx_asked += 1U;
   bool send = fake_kept_pending && (msg->addr == fake_keep_addr) && (msg->bus == 0U);
   if (send) {
     *to_send = fake_kept;

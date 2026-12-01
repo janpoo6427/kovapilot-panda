@@ -29,6 +29,7 @@ for name, argtypes, restype in (
 QUEUES = {name: RING.in_dll(lib, name) for name in ("rx_q", "tx1_q", "tx2_q", "tx3_q")}
 keep_addr = ctypes.c_uint32.in_dll(lib, "fake_keep_addr")
 keep_asked = ctypes.c_uint32.in_dll(lib, "fake_keep_asked")
+rx_tx_asked = ctypes.c_uint32.in_dll(lib, "fake_rx_tx_asked")
 kept_pending = ctypes.c_bool.in_dll(lib, "fake_kept_pending")
 
 SPAS2 = 0x16A
@@ -52,8 +53,13 @@ class TestKeepTx(unittest.TestCase):
     lib.set_safety_hooks(CarParams.SafetyModel.allOutput, 0)
     lib.comms_can_reset()
     keep_addr.value = 0
-    keep_asked.value = 0
     kept_pending.value = False
+    # a slot left by an earlier test is freed by its received frame (the firmware asks the hook only for kept ids)
+    for addr, dat in ((SPAS2, STOCK), (SPAS1, STOCK[:24])):
+      for bus in (0, 1, 2):
+        self.rx(addr, dat, bus)
+    keep_asked.value = 0
+    rx_tx_asked.value = 0
     for name in QUEUES:
       drain(name)
 
@@ -85,6 +91,34 @@ class TestKeepTx(unittest.TestCase):
     self.rx(SPAS2, STOCK, 0)
     self.assertEqual(drain("tx1_q"), [])
     self.assertEqual(drain("rx_q"), [])
+
+  def test_hook_asked_only_for_the_kept_id(self):
+    # kova_drivefix_1201: nothing kept, the safety mode is never asked (every received frame used to ask it)
+    for _ in range(5):
+      self.rx(SPAS2, STOCK, 0)
+      self.rx(SPAS1, STOCK[:24], 0)
+      self.rx(0x12A, STOCK, 0)
+    self.assertEqual(rx_tx_asked.value, 0)
+    keep_addr.value = SPAS2
+    self.send(SPAS2, OURS, 0)
+    self.send(SPAS2, OURS, 0)  # a newer one replaces it, still one wait
+    # other ids and the same id on another bus do not ask, the kept frame still waits
+    self.rx(SPAS1, STOCK[:24], 0)
+    self.rx(0x12A, STOCK, 0)
+    self.rx(SPAS2, STOCK, 2)
+    self.assertEqual(rx_tx_asked.value, 0)
+    self.assertEqual(drain("tx1_q"), [])
+    # the stock frame of that id on that bus asks once and releases it
+    self.rx(SPAS2, STOCK, 0)
+    self.assertEqual(rx_tx_asked.value, 1)
+    self.assertEqual(drain("tx1_q"), [(SPAS2, OURS, 0, 0)])
+    # released: the next stock frames do not ask until another frame is kept
+    self.rx(SPAS2, STOCK, 0)
+    self.assertEqual(rx_tx_asked.value, 1)
+    self.send(SPAS2, OURS, 0)
+    self.rx(SPAS2, STOCK, 0)
+    self.assertEqual(rx_tx_asked.value, 2)
+    self.assertEqual(drain("tx1_q"), [(SPAS2, OURS, 0, 0)])
 
   def test_rejected_frame_is_not_offered_to_keep(self):
     lib.set_safety_hooks(CarParams.SafetyModel.noOutput, 0)
