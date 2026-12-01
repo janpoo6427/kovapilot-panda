@@ -236,6 +236,9 @@ bool can_check_checksum(CANPacket_t *packet) {
 #ifdef SAFETY_KEEP_TX_HOOKS
 void can_send_kept_after_rx(const CANPacket_t *to_push);
 #endif
+#ifdef SAFETY_FWD_REPLACE_HOOKS
+void can_fwd_replace(const CANPacket_t *to_push, CANPacket_t *to_send);
+#endif
 
 void can_send(CANPacket_t *to_push, uint8_t bus_number, bool skip_tx_hook) {
   bool tx_allowed = skip_tx_hook;
@@ -247,7 +250,14 @@ void can_send(CANPacket_t *to_push, uint8_t bus_number, bool skip_tx_hook) {
     if (tx_allowed && safety_tx_kept(to_push)) {
       // kept by the safety mode: not queued now and not returned as rejected (see can_send_kept_after_rx)
       tx_bus = PANDA_CAN_CNT;
+      #ifdef SAFETY_FWD_REPLACE_HOOKS
+      // a kept frame that only gives the bytes for forwarded copies (can_fwd_replace) waits for no received frame
+      if (!safety_fwd_replace_source(to_push)) {
+        can_kept_rx_add(to_push->addr, bus_number);
+      }
+      #else
       can_kept_rx_add(to_push->addr, bus_number);
+      #endif
     }
     #endif
     mpu_safety_close();
@@ -283,6 +293,22 @@ void can_send_kept_after_rx(const CANPacket_t *to_push) {
       can_set_checksum(&to_send);
       can_send(&to_send, to_push->bus, true);
     }
+  }
+}
+#endif
+
+#ifdef SAFETY_FWD_REPLACE_HOOKS
+// KOVA forwarded copies with other bytes (kova_hdasync_1201, Hyundai CAN-FD: the driver CRUISE_BUTTONS towards the camera
+// with our MAIN/LFA/SET press bit in the driver's own frame, the driver's counter and timing): called for every forwarded
+// frame after the safety RX hook, before its panda checksum. The safety mode may change the bytes of to_send (same id, bus,
+// length); only frames with the id and bus the mode names reach its hook (opendbc safety.h safety_fwd_replace), so every
+// other forwarded frame costs one id check. Built only when opendbc's safety.h declares it (SAFETY_FWD_REPLACE_HOOKS).
+void can_fwd_replace(const CANPacket_t *to_push, CANPacket_t *to_send) {
+  // the check only reads the safety setup (readable while the MPU region is closed): the region opens for the named frames only
+  if (safety_fwd_replace_wanted(to_push)) {
+    mpu_safety_open();
+    (void)safety_fwd_replace(to_push, to_send);
+    mpu_safety_close();
   }
 }
 #endif

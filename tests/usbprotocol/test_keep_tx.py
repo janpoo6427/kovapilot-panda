@@ -20,6 +20,7 @@ for name, argtypes, restype in (
   ("can_pop", [RING, PKT], ctypes.c_bool),
   ("can_send", [PKT, ctypes.c_uint8, ctypes.c_bool], None),
   ("can_send_kept_after_rx", [PKT], None),
+  ("can_fwd_replace", [PKT, PKT], None),
   ("comms_can_reset", [], None),
 ):
   func = getattr(lib, name)
@@ -31,6 +32,9 @@ keep_addr = ctypes.c_uint32.in_dll(lib, "fake_keep_addr")
 keep_asked = ctypes.c_uint32.in_dll(lib, "fake_keep_asked")
 rx_tx_asked = ctypes.c_uint32.in_dll(lib, "fake_rx_tx_asked")
 kept_pending = ctypes.c_bool.in_dll(lib, "fake_kept_pending")
+source_addr = ctypes.c_uint32.in_dll(lib, "fake_source_addr")
+source_asked = ctypes.c_uint32.in_dll(lib, "fake_source_asked")
+replace_asked = ctypes.c_uint32.in_dll(lib, "fake_replace_asked")
 
 SPAS2 = 0x16A
 SPAS1 = 0x165
@@ -54,6 +58,7 @@ class TestKeepTx(unittest.TestCase):
     lib.comms_can_reset()
     keep_addr.value = 0
     kept_pending.value = False
+    source_addr.value = 0
     # a slot left by an earlier test is freed by its received frame (the firmware asks the hook only for kept ids)
     for addr, dat in ((SPAS2, STOCK), (SPAS1, STOCK[:24])):
       for bus in (0, 1, 2):
@@ -144,6 +149,37 @@ class TestKeepTx(unittest.TestCase):
     self.send(SPAS2, OURS, 2)
     self.assertEqual(drain("tx3_q"), [(SPAS2, OURS, 2, 0)])
     self.assertFalse(kept_pending.value)
+
+  # *** kova_hdasync_1201: SAFETY_FWD_REPLACE_HOOKS ***
+
+  def test_fwd_replace_source_waits_for_no_frame(self):
+    # a kept frame that only gives bytes for forwarded copies registers no wait: no received frame asks the rx_tx hook
+    keep_addr.value = 0x1CF
+    source_addr.value = 0x1CF
+    self.send(0x1CF, OURS[:8], 0)
+    self.assertEqual(keep_asked.value, 1)
+    self.assertEqual(source_asked.value, 1)
+    self.assertEqual(drain("tx1_q"), [])
+    self.assertEqual(drain("rx_q"), [])
+    for _ in range(3):
+      self.rx(0x1CF, STOCK[:8], 0)
+    self.assertEqual(rx_tx_asked.value, 0)
+    self.assertEqual(drain("tx1_q"), [])
+    # another kept id still waits for its received frame as before
+    keep_addr.value = SPAS2
+    self.send(SPAS2, OURS, 0)
+    self.rx(SPAS2, STOCK, 0)
+    self.assertEqual(rx_tx_asked.value, 1)
+    self.assertEqual(drain("tx1_q"), [(SPAS2, OURS, 0, 0)])
+
+  def test_fwd_replace_changes_only_the_named_frames(self):
+    source_addr.value = 0x1CF
+    for addr, replaced in ((0x1CF, True), (0x1AA, False)):
+      rx = libpanda_py.make_CANPacket(addr, 0, STOCK[:8])
+      out = libpanda_py.make_CANPacket(addr, 2, STOCK[:8])
+      lib.can_fwd_replace(rx, out)
+      self.assertEqual(bytes(out.data[:8]), STOCK[:2] + (b"\x80" if replaced else STOCK[2:3]) + STOCK[3:8], hex(addr))
+    self.assertEqual(replace_asked.value, 1)  # asked only for the named frame (safety_fwd_replace_wanted)
 
 
 if __name__ == "__main__":

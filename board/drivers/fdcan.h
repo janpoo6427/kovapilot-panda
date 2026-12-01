@@ -218,6 +218,10 @@ static void can_rx(uint8_t can_number) {
       to_send.bus = to_push.bus;
       to_send.data_len_code = to_push.data_len_code;
       (void)memcpy(to_send.data, to_push.data, dlc_to_len[to_push.data_len_code]);
+      #ifdef SAFETY_FWD_REPLACE_HOOKS
+      // KOVA: the safety mode may change the bytes of the forwarded copy (can_common.h can_fwd_replace)
+      can_fwd_replace(&to_push, &to_send);
+      #endif
       can_set_checksum(&to_send);
 
       can_send(&to_send, bus_fwd_num, true);
