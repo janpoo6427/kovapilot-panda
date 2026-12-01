@@ -11,7 +11,9 @@ commaai/panda를 kovapilot용으로 가른 것. 바탕: kovapilot `panda` 하위
   순정 프레임이 들어온 그 순간 안전 코드가 돌려주는 프레임을 같은 버스로 바로 보낸다.
   - `board/drivers/can_common.h` `can_send`: TX 훅이 받아들인 뒤 `safety_tx_kept()`가 참이면 큐에 넣지 않음(거절로도 안 돌려줌).
   - `board/drivers/can_common.h` `can_send_kept_after_rx`, `board/drivers/fdcan.h` 받기: RX 훅 바로 뒤 `safety_rx_tx_hook()`가 돌려준 프레임을 받은 버스로 보냄.
-- 켜지는 조건: opendbc `safety.h`가 `SAFETY_KEEP_TX_HOOKS`를 정의하고 두 함수를 줄 때만 들어간다. 지금 짝인 opendbc(`5f920b0a`)에는 없어서, 이 판을 그대로 구우면 지금 판다와 똑같이 동작한다.
+- 켜지는 조건: opendbc `safety.h`가 `SAFETY_KEEP_TX_HOOKS`를 정의하고 두 함수를 줄 때만 들어간다. 옛 opendbc(`5f920b0a`, `6a6f8b3f`)에는 없어서 그대로 구우면 옛 판다와 똑같이 동작한다.
+  opendbc feature/adas-longitudinal-activation `6a6f8b3f` 다음 판(kova_pandablink_go_1201)부터 두 훅이 있고, 현대 CAN-FD SPAS1/SPAS2 깜빡이 프레임만 맡아 둔다.
+- 시험용 `tests/libpanda/panda.c`(`LIBPANDA_FAKE_KEEP`, `libpanda_keep.so`): opendbc에 진짜 훅이 있으면 그 이름을 바꿔 두고 가짜 훅을 쓴다(진짜 훅과 이름이 겹치면 빌드가 깨짐). `libpanda.so`는 진짜 훅을 쓴다.
 - opendbc에 필요한 것(이 저장소 밖):
   - `#define SAFETY_KEEP_TX_HOOKS`
   - `bool safety_tx_kept(const CANPacket_t *msg);` TX 훅이 받아들인 바로 뒤 불림. 참이면 안전 코드가 그 프레임을 맡아 둠.
@@ -21,4 +23,5 @@ commaai/panda를 kovapilot용으로 가른 것. 바탕: kovapilot `panda` 하위
 ## Kept host frames (English)
 A safety mode may accept a host frame and keep it; the firmware then sends what the safety mode's `safety_rx_tx_hook`
 returns right behind the received frame, on the same bus (carrot panda `fdcan.h` 274~279, `can_common.h` 355~360).
-Only built when opendbc's `safety.h` defines `SAFETY_KEEP_TX_HOOKS`; with the current opendbc nothing changes.
+Only built when opendbc's `safety.h` defines `SAFETY_KEEP_TX_HOOKS` (opendbc after `6a6f8b3f`); with an older opendbc nothing
+changes. The test library `libpanda_keep.so` renames the real hooks and uses its stand-in ones.

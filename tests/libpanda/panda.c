@@ -16,14 +16,26 @@ void mpu_safety_close(void) { }
 #include "sys/faults.h"
 #include "libc.h"
 #include "boards/board_declarations.h"
+#ifdef LIBPANDA_FAKE_KEEP
+// opendbc with SAFETY_KEEP_TX_HOOKS defines the real hooks in safety.h: they get other names here, so the stand-in below is
+// what drivers/can_common.h calls in libpanda_keep.so (libpanda.so keeps the real ones)
+#define safety_tx_kept opendbc_safety_tx_kept
+#define safety_rx_tx_hook opendbc_safety_rx_tx_hook
+#endif
 #include "opendbc/safety/safety.h"
+#ifdef LIBPANDA_FAKE_KEEP
+#undef safety_tx_kept
+#undef safety_rx_tx_hook
+#endif
 #include "main_definitions.h"
 
 #ifdef LIBPANDA_FAKE_KEEP
 // KOVA, test only (libpanda_keep.so): stands in for a safety mode with SAFETY_KEEP_TX_HOOKS so the firmware side in
-// drivers/can_common.h is tested before opendbc has the hooks. It keeps one accepted frame of fake_keep_addr on bus 0
-// and hands it back when a frame with the same id comes in on bus 0, once.
+// drivers/can_common.h is tested on its own, with or without the opendbc hooks. It keeps one accepted frame of
+// fake_keep_addr on bus 0 and hands it back when a frame with the same id comes in on bus 0, once.
+#ifndef SAFETY_KEEP_TX_HOOKS
 #define SAFETY_KEEP_TX_HOOKS
+#endif
 uint32_t fake_keep_addr = 0U;
 uint32_t fake_keep_asked = 0U;
 bool fake_kept_pending = false;
