@@ -237,7 +237,7 @@ bool can_check_checksum(CANPacket_t *packet) {
 void can_send_kept_after_rx(const CANPacket_t *to_push);
 #endif
 #ifdef SAFETY_FWD_REPLACE_HOOKS
-void can_fwd_replace(const CANPacket_t *to_push, CANPacket_t *to_send);
+bool can_fwd_replace(const CANPacket_t *to_push, CANPacket_t *to_send);
 #endif
 
 void can_send(CANPacket_t *to_push, uint8_t bus_number, bool skip_tx_hook) {
@@ -303,15 +303,63 @@ void can_send_kept_after_rx(const CANPacket_t *to_push) {
 // frame after the safety RX hook, before its panda checksum. The safety mode may change the bytes of to_send (same id, bus,
 // length); only frames with the id and bus the mode names reach its hook (opendbc safety.h safety_fwd_replace), so every
 // other forwarded frame costs one id check. Built only when opendbc's safety.h declares it (SAFETY_FWD_REPLACE_HOOKS).
-void can_fwd_replace(const CANPacket_t *to_push, CANPacket_t *to_send) {
+// Returns true if the safety mode changed the bytes (the copy then carries host bytes, see can_forward).
+bool can_fwd_replace(const CANPacket_t *to_push, CANPacket_t *to_send) {
+  bool replaced = false;
   // the check only reads the safety setup (readable while the MPU region is closed): the region opens for the named frames only
   if (safety_fwd_replace_wanted(to_push)) {
     mpu_safety_open();
-    (void)safety_fwd_replace(to_push, to_send);
+    replaced = safety_fwd_replace(to_push, to_send);
     mpu_safety_close();
   }
+  return replaced;
 }
 #endif
+
+// KOVA kova_txfix_1202 (janpoo 12/02 05:16, plan A): a forwarded frame (one bus to another) goes into the TX queue only while
+// that queue keeps CAN_FWD_MIN_SLOTS_FREE slots free, one host SPI bulk (MAX_CAN_MSGS_PER_SPI_BULK_TRANSFER) and a margin.
+// The host may send while every TX queue has a bulk free (can_tx_check_min_slots_free, refresh_can_tx_slots_available), so
+// forwarded frames alone can no longer push a queue to where panda refuses the host frames. Before, on the IONIQ 9 the camera
+// bus queue filled with car-to-camera forwards (about 3,300 frames/s) whenever its TX slowed down, panda refused every host
+// SPI write and our SCC_CONTROL, steering, camera MDPS mirror and cluster frames stopped for up to 5.4 s (rlog 000007c8
+// 23:11:17.9, also 000007c2 and 000007c3; kova_txstall_1202). A forwarded frame dropped here counts in tx_buffer_overflow
+// (pandaStates txBufferOverflow) like one dropped at a full queue. A copy the safety mode changed (can_fwd_replace: it carries
+// host bytes, e.g. our CRUISE_BUTTONS press or cluster CCNC_0x161) is not dropped here. The safety checks are not changed.
+#define CAN_FWD_MIN_SLOTS_FREE (MAX_CAN_MSGS_PER_SPI_BULK_TRANSFER + 32U)
+
+bool can_fwd_room(uint8_t bus_number) {
+  bool ret = true;
+  if (bus_number < PANDA_CAN_CNT) {
+    ret = can_slots_empty(can_queues[bus_number]) >= CAN_FWD_MIN_SLOTS_FREE;
+  }
+  return ret;
+}
+
+// The forwarded copy of a received frame (fdcan.h receive, after the safety RX hook): the same id, length and bytes, the
+// bytes the safety mode may change (can_fwd_replace), then into the TX queue of bus_fwd_num if there is room (above).
+void can_forward(const CANPacket_t *to_push, uint8_t bus_fwd_num) {
+  CANPacket_t to_send;
+
+  to_send.fd = to_push->fd;
+  to_send.returned = 0U;
+  to_send.rejected = 0U;
+  to_send.extended = to_push->extended;
+  to_send.addr = to_push->addr;
+  to_send.bus = to_push->bus;
+  to_send.data_len_code = to_push->data_len_code;
+  (void)memcpy(to_send.data, to_push->data, dlc_to_len[to_push->data_len_code]);
+  bool host_bytes = false;
+  #ifdef SAFETY_FWD_REPLACE_HOOKS
+  host_bytes = can_fwd_replace(to_push, &to_send);
+  #endif
+  can_set_checksum(&to_send);
+
+  if (host_bytes || can_fwd_room(bus_fwd_num)) {
+    can_send(&to_send, bus_fwd_num, true);
+  } else {
+    tx_buffer_overflow += 1U;
+  }
+}
 
 bool is_speed_valid(uint32_t speed, const uint32_t *all_speeds, uint8_t len) {
   bool ret = false;

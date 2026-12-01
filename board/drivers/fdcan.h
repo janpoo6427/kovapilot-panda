@@ -208,23 +208,8 @@ static void can_rx(uint8_t can_number) {
     #endif
 
     if (bus_fwd_num >= 0) {
-      CANPacket_t to_send;
-
-      to_send.fd = to_push.fd;
-      to_send.returned = 0U;
-      to_send.rejected = 0U;
-      to_send.extended = to_push.extended;
-      to_send.addr = to_push.addr;
-      to_send.bus = to_push.bus;
-      to_send.data_len_code = to_push.data_len_code;
-      (void)memcpy(to_send.data, to_push.data, dlc_to_len[to_push.data_len_code]);
-      #ifdef SAFETY_FWD_REPLACE_HOOKS
-      // KOVA: the safety mode may change the bytes of the forwarded copy (can_common.h can_fwd_replace)
-      can_fwd_replace(&to_push, &to_send);
-      #endif
-      can_set_checksum(&to_send);
-
-      can_send(&to_send, bus_fwd_num, true);
+      // KOVA kova_txfix_1202: the copy, its safety mode bytes and the TX queue room check (can_common.h can_forward)
+      can_forward(&to_push, (uint8_t)bus_fwd_num);
       can_health[can_number].total_fwd_cnt += 1U;
     }
 

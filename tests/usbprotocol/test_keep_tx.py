@@ -20,7 +20,11 @@ for name, argtypes, restype in (
   ("can_pop", [RING, PKT], ctypes.c_bool),
   ("can_send", [PKT, ctypes.c_uint8, ctypes.c_bool], None),
   ("can_send_kept_after_rx", [PKT], None),
-  ("can_fwd_replace", [PKT, PKT], None),
+  ("can_fwd_replace", [PKT, PKT], ctypes.c_bool),
+  ("can_forward", [PKT, ctypes.c_uint8], None),
+  ("can_fwd_room", [ctypes.c_uint8], ctypes.c_bool),
+  ("can_slots_empty", [RING], ctypes.c_uint32),
+  ("can_tx_check_min_slots_free", [ctypes.c_uint32], ctypes.c_bool),
   ("comms_can_reset", [], None),
 ):
   func = getattr(lib, name)
@@ -35,6 +39,9 @@ kept_pending = ctypes.c_bool.in_dll(lib, "fake_kept_pending")
 source_addr = ctypes.c_uint32.in_dll(lib, "fake_source_addr")
 source_asked = ctypes.c_uint32.in_dll(lib, "fake_source_asked")
 replace_asked = ctypes.c_uint32.in_dll(lib, "fake_replace_asked")
+tx_overflow = ctypes.c_uint32.in_dll(lib, "tx_buffer_overflow")
+SPI_BULK = 170  # board/config.h MAX_CAN_MSGS_PER_SPI_BULK_TRANSFER
+FWD_MIN_FREE = SPI_BULK + 32  # board/drivers/can_common.h CAN_FWD_MIN_SLOTS_FREE
 
 SPAS2 = 0x16A
 SPAS1 = 0x165
@@ -65,6 +72,8 @@ class TestKeepTx(unittest.TestCase):
         self.rx(addr, dat, bus)
     keep_asked.value = 0
     rx_tx_asked.value = 0
+    replace_asked.value = 0
+    source_asked.value = 0
     for name in QUEUES:
       drain(name)
 
@@ -180,6 +189,60 @@ class TestKeepTx(unittest.TestCase):
       lib.can_fwd_replace(rx, out)
       self.assertEqual(bytes(out.data[:8]), STOCK[:2] + (b"\x80" if replaced else STOCK[2:3]) + STOCK[3:8], hex(addr))
     self.assertEqual(replace_asked.value, 1)  # asked only for the named frame (safety_fwd_replace_wanted)
+
+  # *** kova_txfix_1202: forwarded frames leave room for the host (can_forward, CAN_FWD_MIN_SLOTS_FREE) ***
+  # 넘김 프레임만으로는 보내기 줄을 콤마 SPI 문턱(빈 칸 170) 아래로 채우지 않고, 콤마 프레임은 그때도 들어가는지 본다.
+
+  def forward(self, addr, dat, rx_bus, fwd_bus):
+    lib.can_forward(libpanda_py.make_CANPacket(addr, rx_bus, dat), fwd_bus)
+
+  def test_forward_stops_before_the_host_threshold(self):
+    free0 = lib.can_slots_empty(QUEUES["tx3_q"])
+    overflow0 = tx_overflow.value
+    for _ in range(free0):
+      self.forward(0x1AA, STOCK[:8], 0, 2)
+    queued = free0 - lib.can_slots_empty(QUEUES["tx3_q"])
+    # the queue keeps one SPI bulk (170) and the margin (32) free: 414 - 202 + 1 frames went in, the rest counted as dropped
+    self.assertEqual(queued, free0 - FWD_MIN_FREE + 1)
+    self.assertEqual(lib.can_slots_empty(QUEUES["tx3_q"]), FWD_MIN_FREE - 1)
+    self.assertEqual(tx_overflow.value - overflow0, free0 - queued)
+    self.assertTrue(lib.can_tx_check_min_slots_free(SPI_BULK))
+    # host frames still go in (here the stand-in mode keeps nothing): up to a full queue, then counted as overflow
+    for _ in range(FWD_MIN_FREE - 1):
+      self.send(0x1AA, OURS[:8], 2)
+    self.assertEqual(lib.can_slots_empty(QUEUES["tx3_q"]), 0)
+    out = drain("tx3_q")
+    self.assertEqual(len(out), free0)
+    self.assertEqual([d[:8] for _, d, _, _ in out[-(FWD_MIN_FREE - 1):]], [OURS[:8]] * (FWD_MIN_FREE - 1))
+
+  def test_forward_room_per_queue(self):
+    # a full camera bus queue does not drop forwards to the car bus
+    for _ in range(lib.can_slots_empty(QUEUES["tx3_q"])):
+      self.forward(0x1AA, STOCK[:8], 0, 2)
+    overflow0 = tx_overflow.value
+    for _ in range(10):
+      self.forward(0x1AB, STOCK[:8], 2, 0)
+    self.assertEqual(tx_overflow.value, overflow0)
+    self.assertEqual(len(drain("tx1_q")), 10)
+    drain("tx3_q")
+
+  def test_forward_with_host_bytes_not_dropped(self):
+    # a copy the safety mode changed carries host bytes (our press, the cluster frame): it goes in like a host frame
+    source_addr.value = 0x1CF
+    for _ in range(lib.can_slots_empty(QUEUES["tx3_q"])):
+      self.forward(0x1AA, STOCK[:8], 0, 2)
+    overflow0 = tx_overflow.value
+    self.forward(0x1AA, STOCK[:8], 0, 2)
+    self.forward(0x1CF, STOCK[:8], 0, 2)
+    self.assertEqual(tx_overflow.value - overflow0, 1)
+    out = drain("tx3_q")
+    self.assertEqual((out[-1][0], out[-1][1][:8]), (0x1CF, STOCK[:2] + b"\x80" + STOCK[3:8]))
+    self.assertTrue(lib.can_fwd_room(1))
+    self.assertTrue(lib.can_fwd_room(2))  # drained again
+
+  def test_forward_copy_unchanged(self):
+    self.forward(0x1AA, STOCK, 0, 2)
+    self.assertEqual(drain("tx3_q"), [(0x1AA, STOCK, 0, 0)])
 
 
 if __name__ == "__main__":
