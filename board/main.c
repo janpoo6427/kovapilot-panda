@@ -80,6 +80,7 @@ void set_safety_mode(uint16_t mode, uint16_t param) {
       break;
   }
   can_init_all();
+  kova_power_save_mask_can_irq();  // KOVA kova_pandapsirq_1212: power save keeps its unused CAN interrupts off (main_comms.h)
 }
 
 // SILENT clears controls_allowed and opens the relay
@@ -154,6 +155,7 @@ static void tick_handler(void) {
 
       // re-init everything that uses harness status
       can_init_all();
+      kova_power_save_mask_can_irq();  // KOVA kova_pandapsirq_1212: power save keeps its unused CAN interrupts off (main_comms.h)
       set_safety_mode(safety_setup.current_safety_mode, safety_setup.current_safety_param);
       set_power_save_state(power_save_enabled);
     }
