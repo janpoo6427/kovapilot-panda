@@ -11,6 +11,26 @@ void self_test_inject(uint8_t test);
 #endif
 bool is_car_safety_mode(uint16_t mode);
 
+// KOVA kova_pandapsirq_1212 (janpoo 12/12 08:48): power save turns off the interrupts of the two CANs it does not keep
+// (set_power_save_state, board/sys/power_saving.h), but every CAN re-init turns them back on (llcan_init ends with
+// llcan_irq_enable) while their transceivers stay off. With the comma on before ignition, pandad sends NO_OUTPUT again
+// after power save is on, the re-init at the end of set_safety_mode turns the unused CAN interrupt back on, and its error
+// interrupts went over CAN_INTERRUPT_RATE (FAULT_INTERRUPT_RATE_CAN_1, held until a panda reset: 'Getting Ready' after
+// ignition, Tesla HW4.5 logs 2026-12-10 and 12-12). Called right after each re-init (main.c, below): while power save is
+// on outside a car safety mode, turn the same two interrupts off again. Transceivers, IR, power_save_enabled and the kept
+// CAN (CAN ignition) are not touched; with power save off or in a car safety mode nothing changes. Leaving power save
+// (set_power_save_state(false)) turns all on as before. Here, after the is_car_safety_mode declaration, to use that one.
+static void kova_power_save_mask_can_irq(void) {
+  if (power_save_enabled && !is_car_safety_mode(safety_setup.current_safety_mode)) {
+    if (harness.status == HARNESS_STATUS_FLIPPED) {
+      llcan_irq_disable(cans[0]);
+    } else {
+      llcan_irq_disable(cans[2]);
+    }
+    llcan_irq_disable(cans[1]);
+  }
+}
+
 static int get_health_pkt(void *dat) {
   COMPILE_TIME_ASSERT(sizeof(struct health_t) <= USBPACKET_MAX_SIZE);
   struct health_t * health = (struct health_t*)dat;
@@ -249,6 +269,7 @@ int comms_control_handler(ControlPacket_t *req, uint8_t *resp) {
       if ((req->param1 < PANDA_CAN_CNT) && is_speed_valid(req->param2, speeds, sizeof(speeds)/sizeof(speeds[0]))) {
         bus_config[req->param1].can_speed = req->param2;
         bool ret = can_init(CAN_NUM_FROM_BUS_NUM(req->param1));
+        kova_power_save_mask_can_irq();  // KOVA kova_pandapsirq_1212: power save keeps its unused CAN interrupts off (main_comms.h)
         UNUSED(ret);
       }
       break;
@@ -266,6 +287,7 @@ int comms_control_handler(ControlPacket_t *req, uint8_t *resp) {
     case 0xe5:
       can_loopback = req->param1 > 0U;
       can_init_all();
+      kova_power_save_mask_can_irq();  // KOVA kova_pandapsirq_1212: power save keeps its unused CAN interrupts off (main_comms.h)
       break;
     #endif
     // **** 0xe6: set custom clock source period and pulse length
@@ -409,6 +431,7 @@ int comms_control_handler(ControlPacket_t *req, uint8_t *resp) {
         bus_config[req->param1].canfd_enabled = (req->param2 >= bus_config[req->param1].can_speed);
         bus_config[req->param1].brs_enabled = (req->param2 > bus_config[req->param1].can_speed);
         bool ret = can_init(CAN_NUM_FROM_BUS_NUM(req->param1));
+        kova_power_save_mask_can_irq();  // KOVA kova_pandapsirq_1212: power save keeps its unused CAN interrupts off (main_comms.h)
         UNUSED(ret);
       }
       break;
@@ -417,6 +440,7 @@ int comms_control_handler(ControlPacket_t *req, uint8_t *resp) {
       if (req->param1 < PANDA_CAN_CNT) {
         bus_config[req->param1].canfd_non_iso = (req->param2 != 0U);
         bool ret = can_init(CAN_NUM_FROM_BUS_NUM(req->param1));
+        kova_power_save_mask_can_irq();  // KOVA kova_pandapsirq_1212: power save keeps its unused CAN interrupts off (main_comms.h)
         UNUSED(ret);
       }
       break;
