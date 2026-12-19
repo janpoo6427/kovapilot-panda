@@ -69,20 +69,29 @@ static void DMA1_Stream0_IRQ_Handler(void) {
 }
 
 // Playback processing
+// KOVA kova_sndfix_1220 (janpoo 12/20 00:03, plan A): this interrupt never waits for the speaker DMA. It used to spin (up
+// to 100,000 loops) until the speaker DMA (DMA1_Stream1) left the buffer about to be filled; the speaker swaps buffers a
+// fixed time after it is enabled, so during a sound each of the 96 interrupts a second could wait up to one buffer
+// (10.4 ms), and with every interrupt at priority 0 (interrupts.h) CAN and SPI waited too (IONIQ 9 12/19 20:07: panda
+// interrupt load 0.62 -> 0.945 during an alert, camera bus forwarding 3,300 -> about 1,000 frames/s, System Lagging;
+// kova_lag2007_1219, kova_sndcode_1219). Now the speaker buffers follow the received ones (playback_buf = rx_buf_idx)
+// and each received buffer is written sound_tx_shift samples on, running into the other buffer. While the speaker is
+// off, sound_tx_shift is set from the RX DMA position so that, once the speaker starts with a full first buffer (below),
+// each received buffer begins to play as the next one completes: an interrupt up to about one buffer late still writes
+// ahead of the speaker, a later one only leaves part of one buffer unplayed. The VU, amp and mic parts are as before.
+#define SOUND_TX_LEAD (SOUND_TX_BUF_SIZE - 16U)  // KOVA kova_sndfix_1220: one buffer less 16 samples (0.33 ms margin)
+
 static void BDMA_Channel0_IRQ_Handler(void) {
-  static uint8_t playback_buf = 0U;
+  static uint16_t sound_tx_shift = SOUND_TX_LEAD;  // KOVA kova_sndfix_1220: kept while the speaker DMA runs
 
   BDMA->IFCR |= BDMA_IFCR_CGIF0; // clear flag
 
   uint8_t rx_buf_idx = (((BDMA_Channel0->CCR & BDMA_CCR_CT) >> BDMA_CCR_CT_Pos) == 1U) ? 0U : 1U;
-  playback_buf = 1U - playback_buf;
-
-  // wait until we're done playing the current buf
-  for (uint32_t timeout_counter = 100000U; timeout_counter > 0U; timeout_counter--){
-    uint8_t playing_buf = (DMA1_Stream1->CR & DMA_SxCR_CT) >> DMA_SxCR_CT_Pos;
-    if ((playing_buf != playback_buf) || ((DMA1_Stream1->CR & DMA_SxCR_EN) == 0U)) {
-      break;
-    }
+  // KOVA kova_sndfix_1220: no wait (above)
+  uint8_t playback_buf = rx_buf_idx;
+  if (sound_idle_count == 0U) {
+    uint32_t rx_late = (SOUND_RX_BUF_SIZE - BDMA_Channel0->CNDTR) / 2U;  // frames of the next RX buffer already in
+    sound_tx_shift = (rx_late < SOUND_TX_LEAD) ? (uint16_t)(SOUND_TX_LEAD - rx_late) : 0U;
   }
 
   // process samples (shift to 12b and bias to be unsigned)
@@ -92,7 +101,13 @@ static void BDMA_Channel0_IRQ_Handler(void) {
   for (uint16_t i=0U; i < SOUND_RX_BUF_SIZE; i += 2U) {
     // since we are playing mono and receiving stereo, we take every other sample
     uint16_t sample = ((sound_rx_buf[rx_buf_idx][i] + (1UL << 14)) >> 3) & 0xFFFU;
-    sound_tx_buf[playback_buf][i/2U] = sample;
+    // KOVA kova_sndfix_1220: sound_tx_shift samples on, past the end of playback_buf into the other buffer (above)
+    uint16_t pos = (i / 2U) + sound_tx_shift;
+    if (pos < SOUND_TX_BUF_SIZE) {
+      sound_tx_buf[playback_buf][pos] = sample;
+    } else {
+      sound_tx_buf[1U - playback_buf][pos - SOUND_TX_BUF_SIZE] = sample;
+    }
     if (sound_rx_buf[rx_buf_idx][i] > 0U) {
       sound_playing = true;
     }
@@ -117,12 +132,19 @@ static void BDMA_Channel0_IRQ_Handler(void) {
     if (sound_idle_count == 0U) {
       current_board->set_amp_enabled(true);
 
-      // empty the other buf and start playing that
+      // KOVA kova_sndfix_1220: silence before the first samples (playback_buf up to sound_tx_shift) and after them (the
+      // other buffer from sound_tx_shift on, filled by the next interrupt), then play playback_buf from its start with a
+      // full buffer count, not the count left when the speaker was stopped (above)
       for (uint16_t i=0U; i < SOUND_TX_BUF_SIZE; i++) {
-        sound_tx_buf[1U - playback_buf][i] = (1UL << 11);
+        if (i < sound_tx_shift) {
+          sound_tx_buf[playback_buf][i] = (1UL << 11);
+        } else {
+          sound_tx_buf[1U - playback_buf][i] = (1UL << 11);
+        }
       }
       register_clear_bits(&DMA1_Stream1->CR, DMA_SxCR_EN);
-      DMA1_Stream1->CR = (DMA1_Stream1->CR & ~DMA_SxCR_CT_Msk) | ((1UL - playback_buf) << DMA_SxCR_CT_Pos);
+      DMA1_Stream1->CR = (DMA1_Stream1->CR & ~DMA_SxCR_CT_Msk) | ((uint32_t)playback_buf << DMA_SxCR_CT_Pos);
+      DMA1_Stream1->NDTR = SOUND_TX_BUF_SIZE;
       register_set_bits(&DMA1_Stream1->CR, DMA_SxCR_EN);
     }
     sound_idle_count = SOUND_IDLE_TIMEOUT;
